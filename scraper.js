@@ -1319,6 +1319,7 @@ async function setupNetworkCapture(page, log, debugDir, options) {
 const networkState = {
   eventsByFi: new Map(),
   oddsByFi: new Map(),
+  goalOddsByFi: new Map(),    // maps FI -> Map(order -> { odd, selectionId })
   scoresByFi: new Map(),
   timeByFi: new Map(),
   selectionById: new Map(),
@@ -1328,7 +1329,8 @@ const networkState = {
   lastValidOddsByFi: new Map(),
   oiByFi: new Map(),          // maps fixture FI -> market OI (for cross-lookup of odds)
   ftSelectionsByOi: new Map(), // maps OI -> Set of confirmed Fulltime Result selection IDs
-  nonFtSelections: new Set()   // selection IDs from non-FT markets in F|CL (blacklist)
+  nonFtSelections: new Set(),  // selection IDs from non-FT markets in F|CL (blacklist)
+  ovmSelectionMap: new Map()   // selectionId -> { eventFi, go, order } za realtime U|OD ažuriranja
 };
 
 let lastStaleRemoval = null;
@@ -1347,6 +1349,7 @@ function removeFixtureFromState(fi) {
   const associatedOi = networkState.oiByFi.get(fi);
   networkState.eventsByFi.delete(fi);
   networkState.oddsByFi.delete(fi);
+  networkState.goalOddsByFi.delete(fi);
   networkState.scoresByFi.delete(fi);
   networkState.timeByFi.delete(fi);
   networkState.suspendByFi.delete(fi);
@@ -1355,6 +1358,7 @@ function removeFixtureFromState(fi) {
   networkState.lastValidOddsByFi.delete(fi);
   if (associatedOi) {
     networkState.oddsByFi.delete(associatedOi);
+    networkState.goalOddsByFi.delete(associatedOi);
     networkState.lastValidOddsByFi.delete(associatedOi);
     networkState.ftSelectionsByOi.delete(associatedOi);
   }
@@ -1406,7 +1410,10 @@ function extractFixtureId(value) {
 
 function extractSelectionId(value) {
   if (!value) return "";
-  const match = value.match(/OV\d+-(\d+)_/);
+  // Hvata selectionId iz dva formata:
+  // OVM164P194657810-1295407281        (pocetna igra, bez underscora)
+  // OV194657136-1295637117_1_9         (kasna igra, sa underscorom)
+  const match = value.match(/^OV[^-]+-(\d+)/);
   return match ? match[1] : "";
 }
 
@@ -1623,6 +1630,9 @@ function parseBet365Payload(payload, options) {
 
   const now = Date.now();
   let touched = false;
+  // Privremena mapa za OVM ažuriranja u ovom WS frejmu.
+  // Zamjenjuje cijeli goalOddsByFi za meč na kraju frejma (bez akumulacije starih linija).
+  const ovmFrame = new Map(); // eventFi → Map<selectionId, entry>
   for (const raw of segments) {
     const cleaned = raw.replace(/^[\u0000-\u001f]+/g, "").trim();
     if (!cleaned) continue;
@@ -1680,21 +1690,6 @@ function parseBet365Payload(payload, options) {
       let currentMarketName = "";
       let currentMarketId = "";
       const subRecords = fieldBodyRaw.split("|").filter(Boolean);
-      // Diagnostic: log first 5 F|CL messages to fcl-debug.log
-      if (!globalThis._fclDebugCount) globalThis._fclDebugCount = 0;
-      const doFclLog = globalThis._fclDebugCount < 5;
-      if (doFclLog) {
-        globalThis._fclDebugCount++;
-        const logLines = [`\n=== F|CL #${globalThis._fclDebugCount} @ ${new Date().toISOString()} ===`];
-        for (const subRec of subRecords) {
-          const { kind: sk2, fields: sf2 } = parseFields(subRec);
-          if (["CT","EV","PA","MA"].includes(sk2)) {
-            const allFields = Object.entries(sf2).map(([k,v]) => `${k}=${v}`).join(" | ");
-            logLines.push(`  ${sk2}: ${allFields}`);
-          }
-        }
-        fs.appendFileSync(path.join(process.cwd(), "fcl-debug.log"), logLines.join("\n") + "\n");
-      }
       for (const subRec of subRecords) {
         const { kind: sk, fields: sf } = parseFields(subRec);
         if (sk === "CT" && sf.NA) {
@@ -1719,6 +1714,19 @@ function parseBet365Payload(payload, options) {
           if (sf.OI) {
             networkState.oiByFi.set(currentFi, sf.OI);
             networkState.oiByFi.set(sf.OI, currentFi);
+            // Retroaktivno preseli goalOdds koji su pohranjeni pod OI (race condition fix)
+            // Ako je OVM I|PA stigao prije F|CL, goalOdds su pod sf.OI umjesto currentFi
+            if (networkState.goalOddsByFi.has(sf.OI)) {
+              const existing = networkState.goalOddsByFi.get(sf.OI);
+              if (!networkState.goalOddsByFi.has(currentFi)) {
+                networkState.goalOddsByFi.set(currentFi, existing);
+              } else {
+                for (const [k, v] of existing) networkState.goalOddsByFi.get(currentFi).set(k, v);
+              }
+              networkState.goalOddsByFi.delete(sf.OI);
+              markFixtureTouched(currentFi, now);
+              touched = true;
+            }
           }
           if (ev.sportId !== null) networkState.sportByFi.set(currentFi, ev.sportId);
           if (sf.SS) networkState.scoresByFi.set(currentFi, sf.SS);
@@ -1730,8 +1738,23 @@ function parseBet365Payload(payload, options) {
         if (sk === "PA" && currentFi) {
           const selectionId = sf.ID || extractSelectionId(sf.IT || "");
           const isFtMarket = currentMarketId === "1777";
-          if (!isFtMarket) {
-            // Non-FT market (7th Goal, HT Result, etc.) — blacklist these selection IDs
+          const paIt = sf.IT || "";
+          const isOvmPa = paIt.startsWith("OVM") && !paIt.startsWith("OVML");
+          if (!isFtMarket && isOvmPa && selectionId && sf.OD) {
+            // Match Goals selection in F|CL — store initial odds in goalOddsByFi
+            const odd = parseBet365Odds(sf.OD);
+            if (odd !== null) {
+              const order = Number.parseInt(sf.OR || "0", 10);
+              // sf.FI in PA is the market OI; resolve back to event FI via oiByFi
+              const goalKeyFi = sf.FI
+                ? (networkState.oiByFi.get(sf.FI) || currentFi)
+                : currentFi;
+              if (!networkState.goalOddsByFi.has(goalKeyFi)) networkState.goalOddsByFi.set(goalKeyFi, new Map());
+              networkState.goalOddsByFi.get(goalKeyFi).set(selectionId, { odd, order, selectionId, go: sf.GO || "" });
+              touched = true;
+            }
+          } else if (!isFtMarket && !isOvmPa) {
+            // Non-FT, non-OVM market (7th Goal, HT Result, etc.) — blacklist these selection IDs
             // so I|PA updates for them are ignored.
             if (selectionId) networkState.nonFtSelections.add(selectionId);
           } else if (sf.OD) {
@@ -1791,19 +1814,24 @@ function parseBet365Payload(payload, options) {
     }
 
     if (messageType === "I" && kind === "PA" && fields.OD && fi) {
-      // Diagnostic: log I|PA for first 60 seconds
-      // Extended trace: log ALL I|PA for tracked match for 5 minutes
-      if (!globalThis._traceStart) globalThis._traceStart = Date.now();
-      if (Date.now() - globalThis._traceStart < 300000) {
-        const line = `${new Date().toISOString()} IPA fi=${fi} OD=${fields.OD} OR=${fields.OR||""} ID=${fields.ID||""} IT=${fields.IT||""} NA=${fields.NA||""}\n`;
-        fs.appendFileSync(path.join(process.cwd(), "trace-all.log"), line);
-      }
       const odd = parseBet365Odds(fields.OD);
       if (odd !== null) {
         const selectionId = fields.ID || extractSelectionId(fields.IT);
         const order = Number.parseInt(fields.OR || "0", 10);
         const itField = fields.IT || "";
         const isOves = itField.startsWith("OVES");
+        // OVM* = eSoccer Match Goals market (OVM21P, OVM164P, etc.)
+        // Key: not OVES, starts with OVM
+        const isOvm = itField.startsWith("OVM") && !itField.startsWith("OVML");
+
+        // Store goal market odds by (fi, selectionId)
+        // fi here is the Match Goals market OI; oiByFi resolves it to the event FI
+        if (isOvm && selectionId) {
+          const eventFi = networkState.oiByFi.get(fi) || fi;
+          if (!ovmFrame.has(eventFi)) ovmFrame.set(eventFi, new Map());
+          ovmFrame.get(eventFi).set(selectionId, { odd, order, selectionId, go: fields.GO || "" });
+          touched = true;
+        }
 
         // OVES = eSoccer Fulltime Result, carries real NA names.
         // Register its selection IDs in ftSelectionsByOi (whitelist).
@@ -1840,6 +1868,22 @@ function parseBet365Payload(payload, options) {
         onCatalogUsed?.("OD", fields.OD, { fi });
         onCatalogUsed?.("ID", fields.ID, { fi });
         const selectionId = prefixSelectionId || fields.ID || "";
+
+        // Realtime OVM ažuriranje: ako je selectionId OVM selekcija, direktno u goalOddsByFi
+        const ovmInfo = selectionId ? networkState.ovmSelectionMap.get(selectionId) : null;
+        if (!globalThis._uodLogged && networkState.ovmSelectionMap.size > 0) {
+          globalThis._uodLogged = true;
+          process.stdout.write("U|OD-PROBE sel="+selectionId+" ovmHit="+!!ovmInfo+" ovmKeys=["+[...networkState.ovmSelectionMap.keys()].slice(0,5).join(",")+"] ovmSize="+networkState.ovmSelectionMap.size+"\n");
+        }
+        if (ovmInfo) {
+          const { eventFi, go, order } = ovmInfo;
+          if (!networkState.goalOddsByFi.has(eventFi)) networkState.goalOddsByFi.set(eventFi, new Map());
+          networkState.goalOddsByFi.get(eventFi).set(selectionId, { odd, order, selectionId, go });
+          markFixtureTouched(eventFi, now);
+          touched = true;
+          continue;
+        }
+
         // Skip non-FT selections identified in F|CL
         if (selectionId && networkState.nonFtSelections.has(selectionId)) {
           continue;
@@ -1861,6 +1905,16 @@ function parseBet365Payload(payload, options) {
         }
       }
     }
+  }
+
+  // Primjeni OVM ažuriranja: zamijeni cijeli goalOdds za meč (bez starih linija)
+  // Istovremeno osvježi ovmSelectionMap za realtime U|OD ažuriranja
+  for (const [eventFi, updates] of ovmFrame) {
+    networkState.goalOddsByFi.set(eventFi, updates);
+    for (const [selId, entry] of updates) {
+      networkState.ovmSelectionMap.set(selId, { eventFi, go: entry.go, order: entry.order });
+    }
+    markFixtureTouched(eventFi, now);
   }
 
   const removedStale = cleanupStaleFixtures(now);
@@ -1905,6 +1959,14 @@ function parseBet365Payload(payload, options) {
     }
     const suspend = networkState.suspendByFi.get(fi) || false;
     const lastUpdate = networkState.lastUpdateByFi.get(fi) || 0;
+    // Build goalOdds: sorted array of { order, odd } from OVM21P market
+    const rawGoalOdds = networkState.goalOddsByFi.get(fi);
+    // Sort all entries by selectionId asc, then group by consecutive pairs (OR=0, OR=1)
+    const goalOdds = rawGoalOdds && rawGoalOdds.size > 0
+      ? [...rawGoalOdds.values()]
+          .sort((a, b) => Number(a.selectionId) - Number(b.selectionId))
+          .map(({ odd, order, selectionId, go }) => ({ selectionId, order, odd, go: go || "" }))
+      : [];
     snapshot.push({
       id: makeMatchId({
         teams,
@@ -1916,6 +1978,7 @@ function parseBet365Payload(payload, options) {
       time,
       score,
       odds,
+      goalOdds,
       competition: event.competition || "",
       suspend,
       sportId: event.sportId,
@@ -2055,34 +2118,24 @@ function collectStringsFromJson(value, out, limit) {
 }
 
 async function handleConsent(page, log) {
-  // "Prihvati sve" mora pre "Prihvati" — inače ostaje cookie wall bez live WS podataka.
   const selectors = [
-    "button:has-text('Prihvati sve')",
-    "button:has-text('Prihvati Sve')",
-    "button:has-text('Accept All')",
-    "button:has-text('Accept all')",
+    "button:has-text('Prihvati')",
     "button:has-text('Prihvatam')",
     "button:has-text('Slažem se')",
-    "button:has-text('I Agree')",
-    "button:has-text('Prihvati')",
     "button:has-text('Accept')",
+    "button:has-text('I Agree')",
     "button:has-text('OK')",
     "button:has-text('U redu')"
   ];
   try {
-    for (let pass = 0; pass < 2; pass += 1) {
-      let clicked = false;
-      for (const selector of selectors) {
-        const locator = page.locator(selector).first();
-        if (await locator.isVisible().catch(() => false)) {
-          await locator.click({ timeout: 2000 }).catch(() => null);
-          log("info", `Clicked consent: ${selector}`);
-          await page.waitForTimeout(1500);
-          clicked = true;
-          break;
-        }
+    for (const selector of selectors) {
+      const locator = page.locator(selector).first();
+      if (await locator.isVisible().catch(() => false)) {
+        await locator.click({ timeout: 2000 }).catch(() => null);
+        log("info", `Clicked consent: ${selector}`);
+        await page.waitForTimeout(1000);
+        break;
       }
-      if (!clicked) break;
     }
   } catch (error) {
     log("warn", `Consent handler failed: ${error.message || error}`);

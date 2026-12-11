@@ -1,10 +1,10 @@
 node_modules/
 
 # Chrome profil - sadrzi sesiju i kolacice, nikad ne commitovati
+chrome-golovi/
 profile-cdp/
 profile/
 cdp-profile/
-profile-diag/
 
 # logovi
 *.log
